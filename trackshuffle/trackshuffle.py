@@ -1,4 +1,4 @@
-"""Track Shuffle 0.1.0-test6 for Rhythmbox 3.5.x / GTK3.
+"""Track Shuffle 1.0.0 for Rhythmbox 3.5.x / GTK3.
 
 A native play-order replacement. Never replaces a source's query model or edits
 playlist membership. The deck is a snapshot of track URIs, not a GTK model.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib, GObject, Gtk, Peas, RB
 
-VERSION = '0.1.0-test6'
+VERSION = '1.0.0'
 LOG = logging.getLogger('rhythmbox-track-shuffle')
 ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
 STATE = ROOT / 'rhythmbox-track-shuffle'
