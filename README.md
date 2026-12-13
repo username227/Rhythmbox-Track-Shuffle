@@ -8,5 +8,6 @@ A replacement for Rhythmbox's native shuffle mode, with non-repeating track rand
 - Reshuffle retains the original membership; New Shuffle snapshots the current filtered selection. Replacing an unfinished session requires confirmation.
 - Suspend Shuffle returns to ordinary sequential playback and selects the Music view without discarding the saved deck or interrupting the current track. Clicking Shuffle while already playing the saved session leaves playback uninterrupted.
 - Library browsing does not change the existing shuffle sequence.
+- The active track is highlighted in the queue independently of row selection.
 
-Current experimental build: `0.1.0-test5`.
+Current stable version: `1.0.0`.
