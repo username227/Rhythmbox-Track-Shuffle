@@ -1,4 +1,4 @@
-"""Track Shuffle 0.1.0-test4 for Rhythmbox 3.5.x / GTK3.
+"""Track Shuffle 0.1.0-test5 for Rhythmbox 3.5.x / GTK3.
 
 A native play-order replacement. Never replaces a source's query model or edits
 playlist membership. The deck is a snapshot of track URIs, not a GTK model.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib, GObject, Gtk, Peas, RB
 
-VERSION = '0.1.0-test4'
+VERSION = '0.1.0-test5'
 LOG = logging.getLogger('rhythmbox-track-shuffle')
 ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
 STATE = ROOT / 'rhythmbox-track-shuffle'
@@ -784,44 +784,39 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             action.activate(None)
 
     def toggle(self, _action, _parameter):
+        """One-click resume; explicit queue controls own session replacement."""
         if not self.active:
             return
         if self.dialog is not None:
             self.dialog.present()
             return
-        if self.pending_start:
-            self.abort_start(True, notify=False)
+        if self.pending_start or self.pending_seek:
+            return
+        if self.deck is not None:
+            if self.deck.current:
+                self.resume()
+            else:
+                self.open_queue()
+            return
+        # Never overwrite an unreadable saved session implicitly.
+        if (STATE / 'deck.json').exists():
+            self.open_queue()
+            return
+        source = self.selection_source()
+        if source is None:
+            self.open_queue()
+            return
+        self.start_new(source)
+
+    def suspend(self):
+        """Return to native sequential playback without losing the deck."""
+        if not self.active or self.pending_start or self.pending_seek or self.dialog is not None:
             return
         if self.mode() in MODES:
             self.checkpoint()
             self.settings.set_string('play-order', 'linear-loop' if self.mode() == MODES[1] else 'linear')
             self.sync_button()
-            return
-        source = self.selection_source()
-        if self.deck is None or self.deck.current is None:
-            self.start_new(source)
-            return
-        dlg = Gtk.MessageDialog(transient_for=self.shell.props.window, modal=True,
-                                message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.NONE,
-                                text='Track Shuffle')
-        dlg.format_secondary_text('Resume the saved track sequence, or start a new shuffle using the current filtered selection?')
-        dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
-        dlg.add_button('New Shuffle', 1)
-        dlg.add_button('Resume', 2)
-        dlg.set_default_response(2)
-        self.dialog = dlg
-        dlg.connect('response', self.dialog_response, source)
-        dlg.show_all()
-
-    def dialog_response(self, dlg, response, source):
-        self.dialog = None
-        dlg.destroy()
-        if not self.active:
-            return
-        if response == 1:
-            self.start_new(source)
-        elif response == 2:
-            self.resume()
+            self.refresh_queue()
 
     def enable_mode(self):
         self.settings.set_string('play-order', MODES[1] if self.mode() == 'linear-loop' else MODES[0])
@@ -991,6 +986,9 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             if self.deck is None or not self.deck.current or self.pending_start or self.pending_seek:
                 return
             if self.session_playing():
+                state = self.player.get_playing()
+                if not bool(state[-1] if isinstance(state, tuple) else state):
+                    self.player.playpause()
                 return  # already active; do not restart/seek the current stream
             source = self.resolve(self.deck.source)
             entry = self.lookup(self.deck.current)
@@ -1098,12 +1096,15 @@ class QueueView:
         self.resume_button = Gtk.Button(label='Resume Shuffle')
         self.reshuffle_button = Gtk.Button(label='Reshuffle')
         self.new_button = Gtk.Button(label='New Shuffle')
+        self.suspend_button = Gtk.Button(label='Suspend Shuffle')
         self.resume_button.connect('clicked', lambda *_: self.c.resume())
         self.reshuffle_button.connect('clicked', lambda *_: self.c.confirm_replace('reshuffle'))
         self.new_button.connect('clicked', lambda *_: self.c.confirm_replace('new'))
+        self.suspend_button.connect('clicked', lambda *_: self.c.suspend())
+        self.suspend_button.set_tooltip_text('Return to normal sequential playback; keep the saved shuffle')
         self.reshuffle_button.set_tooltip_text('Shuffle the same saved tracks again; reset history')
         self.new_button.set_tooltip_text('Use the current filters of the last selected Music or ordinary playlist')
-        for button in (self.resume_button, self.reshuffle_button, self.new_button):
+        for button in (self.resume_button, self.reshuffle_button, self.new_button, self.suspend_button):
             controls.pack_start(button, False, False, 0)
         self.hint = Gtk.Label(xalign=0)
         self.hint.set_line_wrap(True)
@@ -1175,6 +1176,7 @@ class QueueView:
         source = self.c.selection_source()
         source_key = self.c.key(source)
         self.resume_button.set_sensitive(bool(d and d.current and not busy and not playing))
+        self.suspend_button.set_sensitive(bool(self.c.mode() in MODES and not busy))
         self.reshuffle_button.set_sensitive(bool(d and not busy))
         self.new_button.set_sensitive(bool(source_key and not busy))
         self.hint.set_text(('New Shuffle uses current filters in: ' + source_key[1] if source_key else
