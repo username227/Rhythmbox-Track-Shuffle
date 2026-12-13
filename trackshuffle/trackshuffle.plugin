@@ -2,9 +2,9 @@
 Loader=python3
 Module=trackshuffle
 IAge=2
-Name=Track Shuffle (Experimental)
+Name=Track Shuffle
 Description=Replaces native shuffle with a persistent, non-repeating track sequence independent of browser filters.
 Authors=username227
 Copyright=Copyright 2026
 Website=https://github.com/username227/Rhythmbox-Track-Shuffle
-Version=0.1.0-test6
+Version=1.0.0
