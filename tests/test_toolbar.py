@@ -19,6 +19,7 @@ class ToolbarTests(TestCase):
         state_file.exists.return_value = False
         self.c = Mock()
         self.c.active = True
+        self.c.queue_window = None
         self.c.dialog = self.c.pending_start = self.c.pending_seek = self.c.deck = None
         self.c.selection_source.return_value = 'Music'
 
@@ -74,3 +75,11 @@ class ToolbarTests(TestCase):
             self.c.settings.set_string.assert_called_with('play-order', expected)
             self.assertIs(self.c.deck, deck)
         self.assertEqual(self.c.checkpoint.call_count, 2)
+        self.c.shell.props.display_page_tree.select.assert_called_with(self.c.shell.props.library_source)
+        self.c.player.play_entry.assert_not_called()
+
+    def test_suspend_hides_fallback_queue_window(self):
+        self.c.mode.return_value = 'shuffle'
+        self.c.queue_window = Mock()
+        suspend(self.c)
+        self.c.queue_window.hide.assert_called_once_with()
