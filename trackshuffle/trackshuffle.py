@@ -817,6 +817,12 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             self.settings.set_string('play-order', 'linear-loop' if self.mode() == MODES[1] else 'linear')
             self.sync_button()
             self.refresh_queue()
+            try:
+                self.shell.props.display_page_tree.select(self.shell.props.library_source)
+                if self.queue_window is not None:
+                    self.queue_window.hide()
+            except Exception:
+                LOG.exception('Cannot return to Music after suspending Track Shuffle')
 
     def enable_mode(self):
         self.settings.set_string('play-order', MODES[1] if self.mode() == 'linear-loop' else MODES[0])
