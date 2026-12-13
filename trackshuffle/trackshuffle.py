@@ -1,4 +1,4 @@
-"""Track Shuffle 0.1.0-test5 for Rhythmbox 3.5.x / GTK3.
+"""Track Shuffle 0.1.0-test6 for Rhythmbox 3.5.x / GTK3.
 
 A native play-order replacement. Never replaces a source's query model or edits
 playlist membership. The deck is a snapshot of track URIs, not a GTK model.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib, GObject, Gtk, Peas, RB
 
-VERSION = '0.1.0-test5'
+VERSION = '0.1.0-test6'
 LOG = logging.getLogger('rhythmbox-track-shuffle')
 ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
 STATE = ROOT / 'rhythmbox-track-shuffle'
@@ -598,6 +598,9 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             self.connect(self.settings, 'changed::play-order', self.changed_mode)
             self.connect(self.player, 'playing-song-changed', self.song_changed)
             self.connect(self.player, 'elapsed-changed', self.elapsed)
+            self.connect(self.player, 'playing-source-changed', lambda *_: self.refresh_queue())
+            self.connect(self.player, 'notify::playing-from-queue', lambda *_: self.refresh_queue())
+            self.connect(self.player, 'playing-changed', lambda *_: self.refresh_queue())
             self.active = True
             self.refresh_native_order(saved_mode)
             self.installing = False
@@ -1085,6 +1088,22 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             self.installing = False
 
 
+def paint_playing_row(tree, cell, highlighted):
+    """Playback marker independent of GTK's interactive row selection."""
+    cell.set_property('weight', 700 if highlighted else 400)
+    cell.set_property('cell-background-set', False)
+    cell.set_property('foreground-set', False)
+    if not highlighted:
+        return
+    style = tree.get_style_context()
+    has_bg, bg = style.lookup_color('theme_selected_bg_color')
+    has_fg, fg = style.lookup_color('theme_selected_fg_color')
+    if has_bg and has_fg:
+        cell.set_property('cell-background-rgba', bg)
+        cell.set_property('foreground-rgba', fg)
+    # Themes without these named colors still get a bold playback marker.
+
+
 class QueueView:
     """Read-only GTK projection of the controller's URI deck, not an RB source."""
     def __init__(self, controller):
@@ -1118,11 +1137,13 @@ class QueueView:
         # number, status, title, artist, album, URI, history index, generation
         self.model = Gtk.ListStore(int, str, str, str, str, str, int, str)
         self.tree = Gtk.TreeView(model=self.model)
+        self.highlight = None
         self.tree.set_search_column(2)
         self.tree.set_enable_search(True)
         for i, label in enumerate(('#', 'Status', 'Title', 'Artist', 'Album')):
             renderer = Gtk.CellRendererText()
             col = Gtk.TreeViewColumn(label, renderer, text=i)
+            col.set_cell_data_func(renderer, self.paint_cell)
             col.set_resizable(True)
             if i == 2:
                 col.set_expand(True)
@@ -1149,6 +1170,16 @@ class QueueView:
             GLib.source_remove(self.fill_id)
             self.fill_id = None
         self.rows = None
+
+    def paint_cell(self, _column, cell, model, it, *_args):
+        row = model[it]
+        paint_playing_row(self.tree, cell, self.highlight == (row[7], row[6], row[5]))
+
+    def update_highlight(self, deck, playing):
+        target = (deck.generation, deck.cursor, deck.current) if playing and deck and deck.current else None
+        if target != self.highlight:
+            self.highlight = target
+            self.tree.queue_draw()
 
     def activate_row(self, _tree, path, _column):
         if self.fill_id is not None:
@@ -1179,6 +1210,7 @@ class QueueView:
         d = self.c.deck
         busy = bool(self.c.pending_start or self.c.pending_seek)
         playing = self.c.session_playing()
+        self.update_highlight(d, playing)
         source = self.c.selection_source()
         source_key = self.c.key(source)
         self.resume_button.set_sensitive(bool(d and d.current and not busy and not playing))
