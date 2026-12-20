@@ -756,13 +756,10 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             return
         if operation == 'new':
             source = self.selection_source()
-        if operation in ('new', 'toolbar') and source is None:
+        if operation == 'new' and source is None:
             self.message('No selection', 'Choose Music or a regular playlist before opening View Shuffle Queue.')
             return
-        if operation == 'toolbar':
-            callback = lambda: self.start_toolbar_shuffle(source)
-        else:
-            callback = lambda: self.start_new(source) if operation == 'new' else self.reshuffle()
+        callback = lambda: self.start_new(source) if operation == 'new' else self.reshuffle()
         if not self.deck or len(self.deck.heard) == len(self.deck.order):
             callback()
             return
@@ -772,11 +769,9 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                                 text='Replace unfinished Track Shuffle?')
         dlg.format_secondary_text(
             'Reshuffle randomizes the same tracks and clears history.' if operation == 'reshuffle'
-            else 'The saved queue and history will be replaced with a new shuffle using the current filters.'
-            if operation == 'toolbar' else
-            'New Shuffle uses the current filters of the last selected Music or regular playlist. The saved queue and history will be replaced.')
+            else 'New Shuffle uses the current filters of the last selected Music or regular playlist. The saved queue and history will be replaced.')
         dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
-        dlg.add_button('New Shuffle' if operation in ('new', 'toolbar') else 'Reshuffle', Gtk.ResponseType.ACCEPT)
+        dlg.add_button('New Shuffle' if operation == 'new' else 'Reshuffle', Gtk.ResponseType.ACCEPT)
         dlg.set_default_response(Gtk.ResponseType.CANCEL)
         self.dialog = dlg
         def respond(dialog, response):
@@ -873,7 +868,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.sync_button()
 
     def toggle(self, _action, _parameter):
-        """Suspend shuffle or create a fresh shuffle from the selection."""
+        """Suspend shuffle or choose how to enable it."""
         if not self.active:
             return
         if self.dialog is not None:
@@ -894,28 +889,65 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             self.refresh_queue()
             return
 
-        entry = self.player.get_playing_entry()
-        source = self.selection_source()
+        # Unlike the sidebar, the toolbar must never use a remembered Music
+        # selection or the playing source while an unrelated queue is visible.
+        selected = self.shell.props.selected_page
+        source = None
+        if self.key(selected) is not None or (
+                self.queue_page is not None and selected == self.queue_page):
+            source = self.selection_source()
+        can_start = self.key(source) is not None and not self.in_queue()
 
-        if entry is not None:
-            if source is None:
-                source = self.player.get_playing_source()
-
-            if self.in_queue() or self.key(source) is None:
-                self.message(
-                    'Track Shuffle unavailable',
-                    'Choose Music or a regular playlist.'
-                )
-                return
-
-        if source is None:
-            self.message(
-                'No selection',
-                'Choose Music or a regular playlist.'
-            )
+        if self.deck is None:
+            if can_start:
+                self.start_toolbar_shuffle(source)
+            else:
+                self.message('No selection',
+                             'There is no saved Track Shuffle to resume. '
+                             'Choose Music or a regular playlist to start a new shuffle.'
+                             if not self.in_queue() else
+                             'Finish playback from the native Play Queue before starting a new Track Shuffle.')
             return
 
-        self.confirm_replace('toolbar', source)
+        self.choose_toolbar_shuffle(source, can_start)
+
+    def choose_toolbar_shuffle(self, source, can_start):
+        """Offer the saved bookmark independently of the selected page."""
+        can_resume = bool(self.deck and self.deck.current)
+        dlg = Gtk.MessageDialog(transient_for=self.shell.props.window,
+                                modal=True, message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE,
+                                text='Track Shuffle')
+        detail = ('Resume the saved shuffle at its bookmark, or start a new shuffle '
+                  'using the current filters. Starting a new shuffle replaces the '
+                  'saved queue and history.')
+        if not can_start:
+            detail += ('\n\nNew Shuffle is unavailable while playing from the native Play Queue.'
+                       if self.in_queue() else
+                       '\n\nSelect Music or a regular playlist to start a new shuffle.')
+        if not can_resume:
+            detail += '\n\nThe saved shuffle has no playback bookmark yet.'
+        dlg.format_secondary_text(detail)
+        dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
+        dlg.add_button('Resume Existing Shuffle', Gtk.ResponseType.APPLY)
+        dlg.add_button('Start New Shuffle', Gtk.ResponseType.ACCEPT)
+        dlg.set_response_sensitive(Gtk.ResponseType.APPLY, can_resume)
+        dlg.set_response_sensitive(Gtk.ResponseType.ACCEPT, can_start)
+        dlg.set_default_response(Gtk.ResponseType.CANCEL)
+        self.dialog = dlg
+
+        def respond(dialog, response):
+            self.dialog = None
+            dialog.destroy()
+            if not self.active or self.pending_start or self.pending_seek:
+                return
+            if response == Gtk.ResponseType.APPLY and can_resume:
+                self.resume()
+            elif response == Gtk.ResponseType.ACCEPT and can_start:
+                self.start_toolbar_shuffle(source)
+
+        dlg.connect('response', respond)
+        dlg.show_all()
 
     def start_toolbar_shuffle(self, source):
         """Create a fresh shuffle using the current selection."""
@@ -930,19 +962,14 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                 )
                 return
 
-            entry = self.player.get_playing_entry()
-            current = uri(entry)
+            if self.in_queue():
+                self.message('Track Shuffle unavailable',
+                             'Finish playback from the native Play Queue before starting a new Track Shuffle.')
+                return
 
-            if entry is not None:
-                playing_source = self.player.get_playing_source()
-
-                if self.in_queue() or playing_source != source:
-                    self.message(
-                        'Different playback source',
-                        'Select the currently playing source first.'
-                    )
-                    return
-
+            if self.player.get_playing_entry() is not None:
+                # An explicit New Shuffle uses the selected source, even when
+                # playback currently belongs to a different source.
                 new = Deck.create(key, tracks)
                 self.start_deck(new, source)
                 return
