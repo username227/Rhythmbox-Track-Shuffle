@@ -16,10 +16,16 @@ class Player:
     def __init__(self, source):
         self.source, self.entry = source, None
         self.plays, self.selected = [], None
+        self.position = 37
+        self.seeks = []
     def get_playing_entry(self): return self.entry
     def get_playing_source(self): return self.source
     def get_property(self, name): return False
-    def get_playing_time(self): return 37
+    def get_playing_time(self): return self.position
+    def set_playing_time(self, position):
+        self.position = position
+        self.seeks.append(position)
+        return True
     def set_selected_source(self, source): self.selected = source
     def play_entry(self, entry, source): self.plays.append((entry.uri, source))
     def get_playing(self): return True
@@ -51,7 +57,17 @@ repo.Gio = NS(SimpleAction=NS(new=lambda *_: Action()))
 repo.GLib = NS(SOURCE_REMOVE=False, SOURCE_CONTINUE=True,
               Variant=lambda _type, value: NS(get_boolean=lambda: value),
               source_remove=lambda _: None, timeout_add=lambda *args: 123)
-repo.Gtk = NS()
+class Dialog:
+    def __init__(self, **kwargs): self.callback = None; self.destroyed = False
+    def format_secondary_text(self, text): self.detail = text
+    def add_button(self, *args): pass
+    def set_default_response(self, response): self.default = response
+    def connect(self, signal, callback): self.callback = callback
+    def show_all(self): pass
+    def destroy(self): self.destroyed = True
+    def respond(self, response): self.callback(self, response)
+repo.Gtk = NS(MessageDialog=Dialog, MessageType=NS(QUESTION=1),
+              ButtonsType=NS(NONE=0), ResponseType=NS(CANCEL=0, ACCEPT=1))
 repo.RB = NS(RhythmDBPropType=NS(LOCATION='LOCATION'))
 old_gi = {name: sys.modules.get(name) for name in ('gi', 'gi.repository')}
 sys.modules['gi'] = gi
@@ -85,7 +101,10 @@ class Tests(unittest.TestCase):
         c.player = Player(self.music)
         c.settings = Settings(c)
         self.pages = []
-        c.shell = NS(props=NS(display_page_tree=NS(select=self.pages.append)))
+        c.shell = NS(props=NS(window=None, display_page_tree=NS(select=self.pages.append)))
+        old = m.random.shuffle
+        m.random.shuffle = lambda order: order.reverse()
+        self.addCleanup(setattr, m.random, "shuffle", old)
         c.key = lambda source: self.key if source is self.music else ('playlist', 'Other') if source is self.other else None
         c.resolve = lambda key: self.music if key == self.key else self.other
         c.selection_source = lambda: self.music
@@ -106,41 +125,62 @@ class Tests(unittest.TestCase):
 
     def toggle(self): self.c.toggle(None, None)
 
-    def test_enable_live_no_restart_and_position(self):
+    def finish_play(self):
+        uri, source = self.c.player.plays[-1]
+        self.c.player.source = source
+        self.c.player.entry = Entry(uri)
+        self.c.player.position = 0
+        self.c.song_changed(self.c.player, self.c.player.entry)
+        self.assertIsNone(self.c.pending_start)
+
+    def test_enable_live_restarts_with_fresh_order(self):
         self.live()
         self.toggle()
         self.assertEqual(self.c.mode(), 'shuffle')
-        self.assertEqual(self.c.deck.current, 'b')
-        self.assertEqual(self.c.position, 37)
-        self.assertFalse(self.c.player.plays)
-        self.assertNotEqual(self.c.candidate(self.music)[2], 'b')
+        self.assertEqual(self.c.player.plays, [('c', self.music)])
+        self.finish_play()
+        self.assertEqual(self.c.deck.current, 'c')
+        self.assertEqual(self.c.position, 0)
+        self.assertEqual(self.c.deck.history, ['c'])
+        d = self.c.deck
         self.toggle()
         self.assertEqual(self.c.mode(), 'linear')
-        self.assertEqual(self.c.deck.current, 'b')
-        self.assertFalse(self.c.player.plays)
-        self.assertEqual(self.pages, [])
+        self.assertIs(self.c.deck, d)
+        self.assertEqual(len(self.c.player.plays), 1)
 
-    def test_saved_membership_is_preserved(self):
-        self.c.deck = m.Deck(self.key, ['a','b','c'], ['a'], 0)
+    def test_saved_membership_replaced_after_confirmation(self):
+        d = self.c.deck = m.Deck(self.key, ['a','b'], ['a'], 0)
         self.live('b')
         self.toggle()
-        self.assertEqual(self.c.deck.history, ['a','b'])
-        self.assertEqual(self.c.deck.order, ['a','b','c'])
+        self.assertIs(self.c.deck, d)
         self.assertFalse(self.c.player.plays)
+        self.c.dialog.respond(m.Gtk.ResponseType.ACCEPT)
+        self.finish_play()
+        self.assertNotEqual(self.c.deck.generation, d.generation)
+        self.assertEqual(self.c.deck.order, ['c','b','a'])
+        self.assertEqual(self.c.deck.history, ['c'])
 
     def test_outside_saved_requires_confirmation(self):
         d = self.c.deck = m.Deck(self.key, ['a','c'], ['a'], 0)
         self.live()
-        calls = []
-        self.c.confirm_replace = lambda *args: calls.append(args)
         self.toggle()
-        self.assertEqual(calls, [('toolbar', self.music)])
         self.assertIs(self.c.deck, d)
         self.assertEqual(self.c.mode(), 'linear')
         self.assertFalse(self.c.player.plays)
-        self.c.start_toolbar_shuffle(self.music)
-        self.assertEqual(self.c.deck.current, 'b')
+        dialog = self.c.dialog
+        self.assertEqual(dialog.default, m.Gtk.ResponseType.CANCEL)
+        dialog.respond(m.Gtk.ResponseType.CANCEL)
+        self.assertTrue(dialog.destroyed)
+        self.assertIsNone(self.c.dialog)
+        self.assertIs(self.c.deck, d)
         self.assertFalse(self.c.player.plays)
+
+    def test_same_first_track_restarts_at_zero(self):
+        self.live('c')
+        self.toggle()
+        self.assertEqual(self.c.player.seeks, [0])
+        self.finish_play()
+        self.assertEqual(self.c.position, 0)
 
     def test_stopped_new_arm_and_play(self):
         # Force a deterministic permutation with a different first track.
@@ -158,15 +198,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.deck.current, 'c')
         self.assertEqual(self.c.mode(), 'shuffle')
 
-    def test_stopped_saved_resumes_with_repeat(self):
+    def test_stopped_saved_replaced_with_repeat(self):
         self.c.settings.value = 'linear-loop'
-        self.c.deck = m.Deck(self.key, ['a','b','c'], ['b'], 0)
+        d = self.c.deck = m.Deck(self.key, ['a','b','c'], ['b'], 0)
         self.c.position = 50
         self.toggle()
+        self.assertIs(self.c.deck, d)
+        self.c.dialog.respond(m.Gtk.ResponseType.ACCEPT)
         self.assertFalse(self.c.player.plays)
         self.c.toolbar_play(None, None)
-        self.assertEqual(self.c.player.plays, [('b', self.music)])
-        self.assertEqual(self.c.pending_seek[2], 50)
+        self.assertEqual(self.c.player.plays, [('c', self.music)])
+        self.finish_play()
+        self.assertIsNone(self.c.pending_seek)
+        self.assertEqual(self.c.position, 0)
         self.assertEqual(self.c.mode(), 'random-by-age-and-rating')
 
     def test_native_play_forwards_when_not_armed(self):
@@ -188,18 +232,20 @@ class Tests(unittest.TestCase):
 
     def test_unreadable_saved_state(self):
         (m.STATE / 'deck.json').write_text('invalid')
-        opened = []
-        self.c.open_queue = lambda: opened.append(True)
+        self.c.load()
+        self.assertIsNone(self.c.deck)
         self.toggle()
-        self.assertEqual(opened, [True])
-        self.assertEqual(self.c.mode(), 'linear')
+        self.assertEqual(self.c.mode(), 'shuffle')
+        self.assertEqual(self.c.deck.order, ['c','b','a'])
+        self.assertFalse(self.c.player.plays)
 
     def test_no_selection(self):
         self.c.selection_source = lambda: None
-        opened = []
-        self.c.open_queue = lambda: opened.append(True)
+        messages = []
+        self.c.message = lambda *args: messages.append(args)
         self.toggle()
-        self.assertEqual(opened, [True])
+        self.assertEqual(messages[0][0], 'No selection')
+        self.assertEqual(self.c.mode(), 'linear')
         self.assertFalse(self.c.player.plays)
 
     def test_busy_and_dialog_guards(self):
@@ -218,6 +264,7 @@ class Tests(unittest.TestCase):
     def test_explicit_suspend_preserves_deck_and_hides_queue(self):
         self.live()
         self.toggle()
+        self.finish_play()
         d = self.c.deck
         hidden = []
         self.c.shell.props.library_source = self.music
@@ -228,15 +275,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.mode(), 'linear-loop')
         self.assertEqual(self.pages, [self.music])
         self.assertEqual(hidden, [True])
-        self.assertFalse(self.c.player.plays)
+        self.assertEqual(len(self.c.player.plays), 1)
 
     def test_change_state_toggle(self):
         self.live()
         self.c.shuffle_state_requested(None, NS(get_boolean=lambda: True))
+        self.finish_play()
         self.assertEqual(self.c.mode(), 'shuffle')
         self.c.shuffle_state_requested(None, NS(get_boolean=lambda: False))
         self.assertEqual(self.c.mode(), 'linear')
-        self.assertFalse(self.c.player.plays)
+        self.assertEqual(len(self.c.player.plays), 1)
 
 if __name__ == '__main__':
     unittest.main()
