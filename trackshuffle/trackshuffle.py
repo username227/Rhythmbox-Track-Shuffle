@@ -1,4 +1,4 @@
-"""Track Shuffle 1.0.0 for Rhythmbox 3.5.x / GTK3.
+"""Track Shuffle 1.1.0 for Rhythmbox 3.5.x / GTK3.
 
 A native play-order replacement. Never replaces a source's query model or edits
 playlist membership. The deck is a snapshot of track URIs, not a GTK model.
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib, GObject, Gtk, Peas, RB
 
-VERSION = '1.0.0'
+VERSION = '1.0.1-test1'
 LOG = logging.getLogger('rhythmbox-track-shuffle')
 ROOT = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
 STATE = ROOT / 'rhythmbox-track-shuffle'
@@ -293,6 +293,8 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.native_types = {}
         self.replaced = []
         self.original_action = self.action = None
+        self.original_play_action = self.play_action = None
+        self.armed_source = None
         self.timer = self.seek_timer = None
         self.dialog = None
         self.active = False
@@ -475,6 +477,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         if self.installing:
             return
         if self.mode() not in MODES:
+            self.armed_source = None
             if self.pending_start:
                 self.abort_start(False, notify=False)
             self.save_position(True)
@@ -484,7 +487,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.refresh_queue()
 
     def song_changed(self, _player, entry):
-        if not self.active or self.mode() not in MODES or self.in_queue():
+        if not self.active or self.installing or self.mode() not in MODES or self.in_queue():
             return
         if entry is None:
             if not self.pending_start:
@@ -507,6 +510,11 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             pending = read_json(PENDING) or {}
             if pending.get('pid') == os.getpid() and pending.get('uri') != u:
                 return
+            # A transition may emit a stale entry while the shell replaces its
+            # play order. Only an actually active outside track can suspend.
+            if uri(self.player.get_playing_entry()) != u:
+                return
+            self.armed_source = None
             intent = self.intent
             self.intent = None
             # A deliberate play outside the session suspends it, rather than
@@ -590,11 +598,13 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             _CONTROLLER = self
             self.register_orders()
             self.action = Gio.SimpleAction.new_stateful('play-shuffle', GLib.VariantType.new('b'), GLib.Variant('b', saved_mode in MODES))
-            self.connect(self.action, 'activate', self.toggle)
+            self.connect(self.action, 'activate', self.shuffle_activated)
+            self.connect(self.action, 'change-state', self.shuffle_state_requested)
             # Same action name, same toolbar/keyboard/menu bindings; original
             # object retained for full restoration when disabled.
             self.app.remove_action('play-shuffle')
             self.app.add_action(self.action)
+            self.install_play_action()
             self.connect(self.settings, 'changed::play-order', self.changed_mode)
             self.connect(self.player, 'playing-song-changed', self.song_changed)
             self.connect(self.player, 'elapsed-changed', self.elapsed)
@@ -741,14 +751,18 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.queue_menu = False
         self.last_source = None
 
-    def confirm_replace(self, operation):
+    def confirm_replace(self, operation, source=None):
         if self.pending_start or self.pending_seek or self.dialog is not None:
             return
-        source = self.selection_source() if operation == 'new' else None
-        if operation == 'new' and source is None:
+        if operation == 'new':
+            source = self.selection_source()
+        if operation in ('new', 'toolbar') and source is None:
             self.message('No selection', 'Choose Music or a regular playlist before opening View Shuffle Queue.')
             return
-        callback = lambda: self.start_new(source) if operation == 'new' else self.reshuffle()
+        if operation == 'toolbar':
+            callback = lambda: self.start_toolbar_shuffle(source)
+        else:
+            callback = lambda: self.start_new(source) if operation == 'new' else self.reshuffle()
         if not self.deck or len(self.deck.heard) == len(self.deck.order):
             callback()
             return
@@ -756,10 +770,13 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                                 modal=True, message_type=Gtk.MessageType.QUESTION,
                                 buttons=Gtk.ButtonsType.NONE,
                                 text='Replace unfinished Track Shuffle?')
-        dlg.format_secondary_text('Reshuffle randomizes the same tracks and clears history.' if operation == 'reshuffle'
-                                  else 'New Shuffle uses the current filters of the last selected Music or regular playlist. The saved queue and history will be replaced.')
+        dlg.format_secondary_text(
+            'Reshuffle randomizes the same tracks and clears history.' if operation == 'reshuffle'
+            else 'The saved queue and history will be replaced with a new shuffle using the current filters.'
+            if operation == 'toolbar' else
+            'New Shuffle uses the current filters of the last selected Music or regular playlist. The saved queue and history will be replaced.')
         dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
-        dlg.add_button('New Shuffle' if operation == 'new' else 'Reshuffle', Gtk.ResponseType.ACCEPT)
+        dlg.add_button('New Shuffle' if operation in ('new', 'toolbar') else 'Reshuffle', Gtk.ResponseType.ACCEPT)
         dlg.set_default_response(Gtk.ResponseType.CANCEL)
         self.dialog = dlg
         def respond(dialog, response):
@@ -786,8 +803,77 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         if action is not None and action.get_enabled():
             action.activate(None)
 
+    def install_play_action(self):
+        # Native Play prioritizes selected browser rows over the play order
+        # when no stream is open. Intercept only an explicitly armed shuffle;
+        # all other Play/Pause requests retain the original native action.
+        original = self.app.lookup_action('play')
+        if original is None or original.get_state() is not None:
+            raise RuntimeError('Native Play action not found')
+        self.original_play_action = original
+        self.play_action = Gio.SimpleAction.new('play', original.get_parameter_type())
+        self.play_action.set_enabled(original.get_enabled())
+        self.connect(self.play_action, 'activate', self.toolbar_play)
+        self.app.remove_action('play')
+        self.app.add_action(self.play_action)
+
+    def restore_play_action(self):
+        if self.original_play_action is None:
+            return
+        current = self.app.lookup_action('play')
+        if current is None or current == self.play_action:
+            if current is not None:
+                self.original_play_action.set_enabled(current.get_enabled())
+                self.app.remove_action('play')
+            self.app.add_action(self.original_play_action)
+        self.play_action = self.original_play_action = None
+
+    def toolbar_play(self, _action, parameter):
+        source = self.armed_source
+
+        if (
+            self.active
+            and source is not None
+            and self.mode() in MODES
+            and self.player.get_playing_entry() is None
+            and not self.in_queue()
+        ):
+            if self.pending_start or self.pending_seek:
+                return
+
+            try:
+                if (
+                    self.deck is not None
+                    and self.deck.source == self.key(source)
+                ):
+                    self.start_deck(self.deck, source)
+                else:
+                    self.start_new(source)
+
+            except Exception as e:
+                LOG.exception('Cannot start toolbar shuffle')
+                self.message(
+                    'Unable to start Track Shuffle', str(e)
+                )
+            return
+
+        if self.original_play_action is not None:
+            self.original_play_action.set_enabled(
+                self.play_action.get_enabled()
+            )
+            self.original_play_action.activate(parameter)
+
+    def shuffle_activated(self, action, value):
+        self.toggle(action, value)
+        self.sync_button()
+
+    def shuffle_state_requested(self, action, value):
+        if value.get_boolean() != (self.mode() in MODES):
+            self.toggle(action, value)
+        self.sync_button()
+
     def toggle(self, _action, _parameter):
-        """One-click resume; explicit queue controls own session replacement."""
+        """Suspend shuffle or create a fresh shuffle from the selection."""
         if not self.active:
             return
         if self.dialog is not None:
@@ -795,21 +881,92 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             return
         if self.pending_start or self.pending_seek:
             return
-        if self.deck is not None:
-            if self.deck.current:
-                self.resume()
-            else:
-                self.open_queue()
+
+        if self.mode() in MODES:
+            self.checkpoint()
+            self.armed_source = None
+            self.settings.set_string(
+                'play-order',
+                'linear-loop' if self.mode() == MODES[1]
+                else 'linear'
+            )
+            self.sync_button()
+            self.refresh_queue()
             return
-        # Never overwrite an unreadable saved session implicitly.
-        if (STATE / 'deck.json').exists():
-            self.open_queue()
-            return
+
+        entry = self.player.get_playing_entry()
         source = self.selection_source()
+
+        if entry is not None:
+            if source is None:
+                source = self.player.get_playing_source()
+
+            if self.in_queue() or self.key(source) is None:
+                self.message(
+                    'Track Shuffle unavailable',
+                    'Choose Music or a regular playlist.'
+                )
+                return
+
         if source is None:
-            self.open_queue()
+            self.message(
+                'No selection',
+                'Choose Music or a regular playlist.'
+            )
             return
-        self.start_new(source)
+
+        self.confirm_replace('toolbar', source)
+
+    def start_toolbar_shuffle(self, source):
+        """Create a fresh shuffle using the current selection."""
+        try:
+            key = self.key(source)
+            tracks = self.snapshot(source)
+
+            if key is None or not tracks:
+                self.message(
+                    'No eligible tracks',
+                    'Choose a non-empty Music or playlist selection.'
+                )
+                return
+
+            entry = self.player.get_playing_entry()
+            current = uri(entry)
+
+            if entry is not None:
+                playing_source = self.player.get_playing_source()
+
+                if self.in_queue() or playing_source != source:
+                    self.message(
+                        'Different playback source',
+                        'Select the currently playing source first.'
+                    )
+                    return
+
+                new = Deck.create(key, tracks)
+                self.start_deck(new, source)
+                return
+
+            self.cancel_session_restore()
+            self.cancel_seek()
+
+            self.deck = Deck.create(key, tracks)
+            self.position = 0
+            self.intent = None
+            self.invalidate_preview()
+
+            self.armed_source = source
+            self.save_deck()
+
+            self.shell.props.display_page_tree.select(source)
+            self.player.set_selected_source(source)
+
+            self.enable_mode()
+            self.refresh_queue()
+
+        except Exception as e:
+            LOG.exception('Cannot create toolbar shuffle')
+            self.message('Unable to enable Track Shuffle', str(e))
 
     def suspend(self):
         """Return to native sequential playback without losing the deck."""
@@ -828,7 +985,9 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                 LOG.exception('Cannot return to Music after suspending Track Shuffle')
 
     def enable_mode(self):
-        self.settings.set_string('play-order', MODES[1] if self.mode() == 'linear-loop' else MODES[0])
+        mode = self.mode()
+        if mode not in MODES:
+            self.settings.set_string('play-order', MODES[1] if mode == 'linear-loop' else MODES[0])
         self.sync_button()
 
     def start_new(self, source):
@@ -877,14 +1036,21 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         if first is None:
             raise RuntimeError('Requested track is not available')
         self.checkpoint()
+        self.armed_source = None
         previous, previous_pos, old_mode = self.deck, self.position, self.mode()
         self.cancel_session_restore()
         self.cancel_seek()
         self.deck, self.position, self.intent = new, 0, None
         self.invalidate_preview()
         if retain:
-            self.enable_mode()
+            # Install the deck before enabling its order; ignore transient
+            # song notifications during the synchronous native order change.
             self.position = self.playing_time() or 0
+            self.installing = True
+            try:
+                self.enable_mode()
+            finally:
+                self.installing = False
             self.save_deck()
             self.save_position(True)
             self.refresh_queue()
@@ -995,6 +1161,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             if self.deck is None or not self.deck.current or self.pending_start or self.pending_seek:
                 return
             if self.session_playing():
+                self.armed_source = None
                 state = self.player.get_playing()
                 if not bool(state[-1] if isinstance(state, tuple) else state):
                     self.player.playpause()
@@ -1007,6 +1174,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
             if self.key(source) != self.deck.source:
                 raise RuntimeError('Saved playback source changed')
             pos = self.position
+            self.armed_source = None
             self.cancel_session_restore()
             self.cancel_seek()
             self.pending_seek = (source, self.deck.current, pos, time.monotonic() + 8)
@@ -1053,6 +1221,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.save_position(True)
         self.active = False
         self.installing = True
+        self.armed_source = None
         self.remove_queue_ui()
         if self.dialog is not None:
             self.dialog.destroy()
@@ -1068,6 +1237,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                 pass
         self.connections.clear()
         try:
+            self.restore_play_action()
             if self.original_action is not None and self.app is not None:
                 current = self.app.lookup_action('play-shuffle')
                 if current is None or current == self.action:

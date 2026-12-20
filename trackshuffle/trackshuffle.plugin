@@ -7,4 +7,5 @@ Description=Replaces native shuffle with a persistent, non-repeating track seque
 Authors=username227
 Copyright=Copyright 2026
 Website=https://github.com/username227/Rhythmbox-Track-Shuffle
-Version=1.0.0
+Version=1.0.1-test1
+
