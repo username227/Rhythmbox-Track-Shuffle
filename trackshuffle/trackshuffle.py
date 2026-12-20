@@ -1,4 +1,4 @@
-"""Track Shuffle 1.0.1-test1 for Rhythmbox 3.5.x / GTK3.
+"""Track Shuffle 1.1.0 for Rhythmbox 3.5.x / GTK3.
 
 A native play-order replacement. Never replaces a source's query model or edits
 playlist membership. The deck is a snapshot of track URIs, not a GTK model.
@@ -772,7 +772,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
                                 text='Replace unfinished Track Shuffle?')
         dlg.format_secondary_text(
             'Reshuffle randomizes the same tracks and clears history.' if operation == 'reshuffle'
-            else 'The current track will keep playing, but the saved queue and history will be replaced.'
+            else 'The saved queue and history will be replaced with a new shuffle using the current filters.'
             if operation == 'toolbar' else
             'New Shuffle uses the current filters of the last selected Music or regular playlist. The saved queue and history will be replaced.')
         dlg.add_button('Cancel', Gtk.ResponseType.CANCEL)
@@ -873,7 +873,7 @@ class TrackShuffle(GObject.Object, Peas.Activatable):
         self.sync_button()
 
     def toggle(self, _action, _parameter):
-        """Toggle shuffle without interrupting playback."""
+        """Suspend shuffle or create a fresh shuffle from the selection."""
         if not self.active:
             return
         if self.dialog is not None:
