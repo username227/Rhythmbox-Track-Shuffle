@@ -58,16 +58,21 @@ repo.GLib = NS(SOURCE_REMOVE=False, SOURCE_CONTINUE=True,
               Variant=lambda _type, value: NS(get_boolean=lambda: value),
               source_remove=lambda _: None, timeout_add=lambda *args: 123)
 class Dialog:
-    def __init__(self, **kwargs): self.callback = None; self.destroyed = False
+    def __init__(self, **kwargs):
+        self.callback = None
+        self.destroyed = False
+        self.buttons = {}
+        self.sensitive = {}
     def format_secondary_text(self, text): self.detail = text
-    def add_button(self, *args): pass
+    def add_button(self, label, response): self.buttons[response] = label
+    def set_response_sensitive(self, response, enabled): self.sensitive[response] = enabled
     def set_default_response(self, response): self.default = response
     def connect(self, signal, callback): self.callback = callback
     def show_all(self): pass
     def destroy(self): self.destroyed = True
     def respond(self, response): self.callback(self, response)
 repo.Gtk = NS(MessageDialog=Dialog, MessageType=NS(QUESTION=1),
-              ButtonsType=NS(NONE=0), ResponseType=NS(CANCEL=0, ACCEPT=1))
+              ButtonsType=NS(NONE=0), ResponseType=NS(CANCEL=0, ACCEPT=1, APPLY=2))
 repo.RB = NS(RhythmDBPropType=NS(LOCATION='LOCATION'))
 old_gi = {name: sys.modules.get(name) for name in ('gi', 'gi.repository')}
 sys.modules['gi'] = gi
@@ -101,13 +106,13 @@ class Tests(unittest.TestCase):
         c.player = Player(self.music)
         c.settings = Settings(c)
         self.pages = []
-        c.shell = NS(props=NS(window=None, display_page_tree=NS(select=self.pages.append)))
+        c.shell = NS(props=NS(window=None, selected_page=self.music,
+                              display_page_tree=NS(select=self.pages.append)))
         old = m.random.shuffle
         m.random.shuffle = lambda order: order.reverse()
         self.addCleanup(setattr, m.random, "shuffle", old)
         c.key = lambda source: self.key if source is self.music else ('playlist', 'Other') if source is self.other else None
         c.resolve = lambda key: self.music if key == self.key else self.other
-        c.selection_source = lambda: self.music
         c.snapshot = lambda source: ['a', 'b', 'c']
         c.lookup = Entry
         c.cancel_session_restore = lambda: None
@@ -175,6 +180,125 @@ class Tests(unittest.TestCase):
         self.assertIs(self.c.deck, d)
         self.assertFalse(self.c.player.plays)
 
+    def saved_deck(self):
+        d = self.c.deck = m.Deck(self.key, ['c','a','b'], ['c','a'], 1)
+        self.c.position = 81
+        return d
+
+    def assert_saved_resume(self, deck):
+        self.assertIs(self.c.deck, deck)
+        self.assertEqual(self.c.player.plays, [('a', self.music)])
+        self.assertEqual(self.c.mode(), 'shuffle')
+        self.assertEqual(self.c.pending_seek[:3], (self.music, 'a', 81))
+        self.finish_play()
+        self.assertEqual(self.c.finish_seek(), m.GLib.SOURCE_REMOVE)
+        self.assertEqual(self.c.player.seeks, [81])
+        self.assertEqual(deck.order, ['c','a','b'])
+        self.assertEqual(deck.history, ['c','a'])
+        self.assertEqual(deck.cursor, 1)
+
+    def test_toolbar_resume_preserves_order_and_bookmark(self):
+        d = self.saved_deck()
+        self.toggle()
+        dialog = self.c.dialog
+        self.assertEqual(dialog.buttons[m.Gtk.ResponseType.APPLY], 'Resume Existing Shuffle')
+        self.assertEqual(dialog.buttons[m.Gtk.ResponseType.ACCEPT], 'Start New Shuffle')
+        self.assertTrue(dialog.sensitive[m.Gtk.ResponseType.APPLY])
+        self.assertTrue(dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.assertFalse(self.c.player.plays)
+        dialog.respond(m.Gtk.ResponseType.APPLY)
+        self.assert_saved_resume(d)
+
+    def group_page(self, name):
+        page = NS(props=NS(name=name))
+        self.c.shell.props.selected_page = page
+        self.c.player.source = page
+        self.live('b')
+        # Even a stale Music selection or fallback queue window must not
+        # permit creating a new track shuffle on another queue page.
+        self.c.last_source = self.music
+        self.c.queue_window = object()
+
+    def test_album_queue_can_resume_but_cannot_start_new(self):
+        d = self.saved_deck()
+        self.group_page('Album Shuffle Queue')
+        self.toggle()
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.APPLY])
+        self.assertFalse(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.c.dialog.respond(m.Gtk.ResponseType.APPLY)
+        self.assert_saved_resume(d)
+
+    def test_folder_queue_can_resume_but_cannot_start_new(self):
+        d = self.saved_deck()
+        self.group_page('Folder Shuffle Queue')
+        self.toggle()
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.APPLY])
+        self.assertFalse(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.c.dialog.respond(m.Gtk.ResponseType.APPLY)
+        self.assert_saved_resume(d)
+
+    def test_group_queue_disabled_new_response_is_ignored(self):
+        d = self.saved_deck()
+        self.group_page('Folder Shuffle Queue')
+        self.toggle()
+        self.c.dialog.respond(m.Gtk.ResponseType.ACCEPT)
+        self.assertIs(self.c.deck, d)
+        self.assertEqual(self.c.mode(), 'linear')
+        self.assertFalse(self.c.player.plays)
+
+    def test_group_queue_no_saved_deck(self):
+        messages = []
+        self.c.message = lambda *args: messages.append(args)
+        for name in ('Album Shuffle Queue', 'Folder Shuffle Queue'):
+            with self.subTest(name=name):
+                self.group_page(name)
+                self.toggle()
+                self.assertIn('no saved Track Shuffle', messages[-1][1])
+                self.assertIsNone(self.c.deck)
+                self.assertIsNone(self.c.dialog)
+                self.assertEqual(self.c.mode(), 'linear')
+                self.assertFalse(self.c.player.plays)
+
+    def test_saved_deck_without_bookmark_disables_resume(self):
+        d = self.c.deck = m.Deck(self.key, ['a','b'])
+        self.toggle()
+        self.assertFalse(self.c.dialog.sensitive[m.Gtk.ResponseType.APPLY])
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.c.dialog.respond(m.Gtk.ResponseType.APPLY)
+        self.assertIs(self.c.deck, d)
+        self.assertFalse(self.c.player.plays)
+        self.assertEqual(self.c.mode(), 'linear')
+
+    def test_completed_deck_still_offers_resume(self):
+        d = self.c.deck = m.Deck(self.key, ['a','b'], ['a','b'], 1)
+        self.toggle()
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.APPLY])
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.c.dialog.respond(m.Gtk.ResponseType.CANCEL)
+        self.assertIs(self.c.deck, d)
+
+    def test_new_shuffle_uses_selected_playlist_not_playing_source(self):
+        d = self.saved_deck()
+        self.live('b')
+        self.c.shell.props.selected_page = self.other
+        self.c.snapshot = lambda source: ['x','y'] if source is self.other else ['a','b','c']
+        self.toggle()
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+        self.c.dialog.respond(m.Gtk.ResponseType.ACCEPT)
+        self.assertEqual(self.c.player.plays, [('y', self.other)])
+        self.finish_play()
+        self.assertEqual(self.c.deck.source, ('playlist', 'Other'))
+        self.assertEqual(self.c.deck.order, ['y','x'])
+        self.assertNotEqual(self.c.deck.generation, d.generation)
+
+    def test_own_queue_page_can_start_new_from_last_source(self):
+        self.saved_deck()
+        self.c.queue_page = object()
+        self.c.shell.props.selected_page = self.c.queue_page
+        self.c.last_source = self.music
+        self.toggle()
+        self.assertTrue(self.c.dialog.sensitive[m.Gtk.ResponseType.ACCEPT])
+
     def test_same_first_track_restarts_at_zero(self):
         self.live('c')
         self.toggle()
@@ -240,7 +364,7 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.c.player.plays)
 
     def test_no_selection(self):
-        self.c.selection_source = lambda: None
+        self.c.shell.props.selected_page = None
         messages = []
         self.c.message = lambda *args: messages.append(args)
         self.toggle()
